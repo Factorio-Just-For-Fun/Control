@@ -10,8 +10,8 @@
   "description": "",
   "dependencies": {
     "discord.js": "^14.28.1",
-    "mongodb": "^6.22.0",
-    "rcon-client": "^4.2.5",
+    "mongodb": "^7.9.1",
+    "rcon-client": "^5.0.0",
     "tail": "^2.2.6"
   },
   "devDependencies": {

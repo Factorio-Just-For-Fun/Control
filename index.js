@@ -45,84 +45,44 @@ function escapeString(content) {
         .replace(/\r/g, "\\r");
 }
 
-const RECONNECT_COOLDOWN_MS = 5000;
+// One client per server. rcon-client 5 connects on the first command, reconnects with backoff by
+// itself, and queues commands while it does; the heartbeat also notices a dead connection while idle.
+const rcons = {};
+function createRcon(server) {
+    const data = settings["servers"][server];
+    const rcon = new Rcon({
+        host: data["host"],
+        port: Number(data["port"]),
+        password: data["password"],
+        // Factorio has no command size limit; the 1446-byte default would reject datastore commands
+        // carrying player JSON and long Discord messages
+        maxCommandBytes: 1024 * 1024,
+        timeout: 15_000,
+        heartbeat: 60_000,
+    });
 
-const rcons = {};              // server -> connected Rcon instance
-const pendingConnects = {};    // server -> in-flight connect promise (dedupes concurrent reconnects)
-const lastConnectFailure = {}; // server -> timestamp of last failed connect (simple backoff)
+    rcon.on("connect", () => console.log(`RCon connected for server ${server}`));
+    rcon.on("disconnect", error => console.error(`RCon disconnected from server ${server}${error ? `: ${error}` : ""}`));
+    rcon.on("reconnecting", ({ attempt, delay, error }) => {
+        // Log the first attempt and then every 10th, so a long outage doesn't flood the console
+        if (attempt === 1 || attempt % 10 === 0)
+            console.error(`RCon reconnecting to server ${server} (attempt ${attempt}, next in ${Math.round(delay / 1000)}s): ${error}`);
+    });
 
-// Tear down an old Rcon instance so its socket and listeners don't leak
-function disposeRcon(server) {
-    const old = rcons[server];
-    if (!old) return;
-    delete rcons[server];
-    old.removeAllListeners();
-    old.on("error", () => {}); // swallow late errors from the dying socket
-    old.end().catch(() => {});
+    rcons[server] = rcon;
+    return rcon;
 }
 
-async function createRcon(server) {
-    if (pendingConnects[server]) return pendingConnects[server];
-
-    const sinceFailure = Date.now() - (lastConnectFailure[server] ?? 0);
-    if (sinceFailure < RECONNECT_COOLDOWN_MS) {
-        throw new Error(`RCon for server ${server} is unavailable, retrying in ${Math.ceil((RECONNECT_COOLDOWN_MS - sinceFailure) / 1000)}s`);
-    }
-
-    pendingConnects[server] = (async () => {
-        disposeRcon(server);
-
-        const data = settings["servers"][server];
-        const rcon = new Rcon({"host": data["host"], "port": data["port"], "password": data["password"]});
-
-        rcon.on("connect", () => console.log(`RCon connected for server ${server}`));
-        rcon.on("authenticated", () => console.log(`RCon authenticated for server ${server}`));
-        rcon.on("end", () => console.error(`RCon closed for server ${server}`));
-        rcon.on("error", error => console.error(`RCon errored for server ${server}\n${error}`));
-
-        try {
-            await rcon.connect();
-        } catch (error) {
-            lastConnectFailure[server] = Date.now();
-            rcon.removeAllListeners();
-            rcon.on("error", () => {});
-            throw error;
-        }
-
-        delete lastConnectFailure[server];
-        rcons[server] = rcon;
-        return rcon;
-    })();
-
-    try {
-        return await pendingConnects[server];
-    } finally {
-        delete pendingConnects[server];
-    }
-}
-
-// Send RCon - if not connected, reconnect
-async function sendRcon(server, command) {
+// Send RCon. Reconnecting is handled by the client; a command that was sent is never re-sent.
+async function sendRcon(server, command, options) {
     console.log(`Sending command to server ${server}: ${command}`);
-
-    let rcon = rcons[server];
-    if (!rcon || !rcon.authenticated) {
-        console.error(`RCon not connected to ${server}, connecting...`);
-        rcon = await createRcon(server);
-    }
-
     try {
-        const response = await rcon.send(command);
+        const response = await rcons[server].send(command, options);
         console.log(`Received response ${response}`);
         return response;
     } catch (error) {
-        console.error(`Received error ${error}`);
-        if (error?.message !== "Not connected") throw error;
-
-        console.error(`RCon disconnected from ${server}, retrying...`);
-        const response = await (await createRcon(server)).send(command);
-        console.log(`Received response ${response}`);
-        return response;
+        console.error(`RCon command to ${server} failed (${error?.code ?? "unknown"}${error?.sent ? ", may have run" : ""}): ${error}`);
+        throw error;
     }
 }
 
@@ -134,10 +94,12 @@ async function main() {
     // Connect RCon, file watcher
     for (let server in settings["servers"]) {
         console.log("Connecting to server " + server)
+        const rcon = createRcon(server);
         try {
-            await createRcon(server);
+            // One attempt now so a wrong host or password shows up in the startup log
+            await rcon.connect();
         } catch (error) {
-            // Don't crash if a game server is down at startup; sendRcon reconnects on demand
+            // Don't crash if a game server is down at startup; the client reconnects when needed
             console.error(`Initial RCon connection to ${server} failed, will retry on demand: ${error}`);
         }
     }
@@ -183,7 +145,8 @@ async function handleDiscordMessage(message) {
 
         for (let server in settings["servers"]) {
             try {
-                const players = (await sendRcon(server, "/players o")).trim().split("\n").slice(1).map(it => it.trim().split(" ")[0]).filter(Boolean);
+                // Short timeout: a down server shouldn't hold up the reply for the others
+                const players = (await sendRcon(server, "/players o", { timeout: 5_000 })).trim().split("\n").slice(1).map(it => it.trim().split(" ")[0]).filter(Boolean);
                 let section = `There are currently ${players.length} player(s) online on ${server}`;
                 if (players.length > 0) section += ` with the names:\n` + players.map(it => `- \`${it}\``).join("\n");
                 sections.push(section);
