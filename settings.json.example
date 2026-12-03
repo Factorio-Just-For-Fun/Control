@@ -13,6 +13,7 @@
             "password": "definitely nope!",
             "chatChannel": "this isnt really a secret 867854345739304960",
             "consoleChannel": "this also isnt really a secret 867857763895738388",
+            "scenario": true,
             "datastore": "this is a mount in pelican panel /factorio-logs/script-output-space-age/ext/datastore.out",
             "log": "this is a mount in pelican panel /factorio-logs/space-age.log"
         }
