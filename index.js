@@ -35,12 +35,15 @@ const discordClient = new Client({ intents: [ GatewayIntentBits.GuildMessages, G
 //
 
 // From https://github.com/clusterio/clusterio/blob/1090197acc96dac673730a0fcf710c2b50bd3c8e/packages/lib/src/lua_tools.ts#L60
+// Quotes are emitted as 3-digit decimal escapes, never as a literal " — the scenario's command
+// parser (e.g. /interface) groups "..." itself before Lua runs, which mangles \" into "\ ".
+// Always 3 digits so a following digit can't be read as part of the escape.
 function escapeString(content) {
     return content
         .replace(/\\/g, "\\\\")
-        .replace(/"/g, '\\"')
-        .replace(/'/g, "\\'")
-        .replace(/\0/g, "\\0")
+        .replace(/"/g, "\\034")
+        .replace(/'/g, "\\039")
+        .replace(/\0/g, "\\000")
         .replace(/\n/g, "\\n")
         .replace(/\r/g, "\\r");
 }
