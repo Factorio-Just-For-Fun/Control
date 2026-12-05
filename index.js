@@ -178,6 +178,16 @@ async function main() {
 const DISCORD_MESSAGE_LIMIT = 2000;
 const DISCORD_CHAT_PREFIX = "[color=#7289DA][Discord]";
 
+// Text in a code block that fits one Discord message; a ``` inside can't end the block early
+function codeBlock(text) {
+    const fence = "```\n", end = "\n```";
+    const suffix = "\n…(truncated)";
+    text = text.replace(/```/g, "`\u200b``");
+    const room = DISCORD_MESSAGE_LIMIT - fence.length - end.length;
+    if (text.length > room) text = text.slice(0, room - suffix.length) + suffix;
+    return fence + text + end;
+}
+
 function truncateForDiscord(text) {
     if (text.length <= DISCORD_MESSAGE_LIMIT) return text;
     const suffix = "\n…(truncated)";
@@ -258,7 +268,15 @@ async function handleDiscordMessage(message) {
             await message.channel.send({ content: truncateForDiscord(`:speech_balloon: | ${ displayName }: ${ message.content }`), allowedMentions: { parse: [] } });
             await message.delete();
 
-            await sendRcon(server, message.content);
+            // Show what the server answered, in a code block cut to Discord's limit
+            let reply;
+            try {
+                const response = (await sendRcon(server, message.content)).trim();
+                reply = response ? codeBlock(response) : ":white_check_mark: | (no output)";
+            } catch (error) {
+                reply = `:x: | The command could not be sent: ${escapeForDiscord(String(error?.message ?? error))}`;
+            }
+            await message.channel.send({ content: reply, allowedMentions: { parse: [] } });
             return;
         }
     }
