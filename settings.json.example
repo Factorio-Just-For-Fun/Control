@@ -17,8 +17,7 @@
             "consoleChannel": "this also isnt really a secret 867857763895738388",
             "scenario": true,
             "datastore": "this is a mount in pelican panel /factorio-logs/script-output-space-age/ext/datastore.out",
-            "moderationChannel": "optional: Discord channel for reports, jails and unjails; leave out to turn the feed off",
-            "moderation": "optional: path of ext/moderation.out, default: next to the datastore file",
+            "moderation": "optional: path of ext/moderation.out (reports, jails and unjails, posted to consoleChannel), default: next to the datastore file",
             "log": "this is a mount in pelican panel /factorio-logs/space-age.log"
         }
     }

@@ -140,8 +140,8 @@ async function main() {
         const data = settings["servers"][server];
         if (data["scenario"]) {
             watchDatastore(server, data["datastore"]);
-            // The moderation feed is written next to the datastore file unless a path is given
-            if (data["moderationChannel"]) {
+            // The moderation feed goes to the console channel; it is written next to the datastore file unless a path is given
+            if (data["consoleChannel"]) {
                 const moderationFile = data["moderation"] ?? path.join(path.dirname(data["datastore"]), "moderation.out");
                 watchLineFile(server, "moderation", moderationFile, (lines, i) => handleModerationLine(server, lines[i]));
             }
@@ -659,7 +659,7 @@ async function handleModerationLine(server, line) {
     }
     for (let attempt = 1; ; attempt++) {
         try {
-            const channel = await discordClient.channels.fetch(settings["servers"][server]["moderationChannel"]);
+            const channel = await discordClient.channels.fetch(settings["servers"][server]["consoleChannel"]);
             await channel.send({ content: truncateForDiscord(content), allowedMentions: { parse: [] } });
             return;
         } catch (error) {
