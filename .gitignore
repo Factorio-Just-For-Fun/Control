@@ -1,2 +1,5 @@
 node_modules/
 settings.json
+
+# datastore read positions (see watchDatastore in index.js)
+state/

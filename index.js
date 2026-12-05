@@ -10,12 +10,15 @@ const { MongoClient } = require("mongodb");
 const { Rcon } = require("rcon-client");
 const { Tail } = require('tail');
 
+// Node
+const fs = require('fs');
+const path = require('path');
+
 //
 // Load Settings
 //
 
 const settings = require("./settings.json");
-const { json } = require('stream/consumers');
 const luaCommand = 'sc';
 
 //
@@ -114,21 +117,20 @@ async function sendRcon(server, command, options) {
 }
 
 async function main() {
-    // Connect + login to Discord
-    console.log("Connecting to Discord");
-    await discordClient.login(settings["discordToken"]);
-
-    // Connect RCon, file watcher
+    // RCon clients: one connect attempt each so a wrong host or password shows up in the startup log.
+    // Not awaited: the client reconnects by itself, and nothing below should wait on a game server.
     for (let server in settings["servers"]) {
         console.log("Connecting to server " + server)
-        const rcon = createRcon(server);
-        try {
-            // One attempt now so a wrong host or password shows up in the startup log
-            await rcon.connect();
-        } catch (error) {
-            // Don't crash if a game server is down at startup; the client reconnects when needed
-            console.error(`Initial RCon connection to ${server} failed, will retry on demand: ${error}`);
-        }
+        createRcon(server).connect().catch(error =>
+            console.error(`Initial RCon connection to ${server} failed, will retry on demand: ${error}`));
+    }
+
+    // File watchers start before Discord, so player data keeps flowing when Discord is down
+    for (let server in settings["servers"]) {
+        // Only scenario servers write a datastore file
+        if (settings["servers"][server]["scenario"])
+            watchDatastore(server, settings["servers"][server]["datastore"]);
+        fileUpdateWatcher(settings["servers"][server]["log"], line => handleConsoleOutputLine(server, line));
     }
 
     console.log("Setting up Discord event handlers");
@@ -142,13 +144,16 @@ async function main() {
         }
     });
 
-    // Create File Watchers
-    for (let server in settings["servers"]) {    
-        // Create Datastore Watcher
-        // Only scenario servers write a datastore file
-        if (settings["servers"][server]["scenario"])
-            fileUpdateWatcher(settings["servers"][server]["datastore"], line => handleDatastoreLine(server, line));
-        fileUpdateWatcher(settings["servers"][server]["log"], line => handleConsoleOutputLine(server, line));
+    // Connect + login to Discord, retrying: a Discord outage or bad token must not stop the datastore
+    console.log("Connecting to Discord");
+    for (let attempt = 1; ; attempt++) {
+        try {
+            await discordClient.login(settings["discordToken"]);
+            break;
+        } catch (error) {
+            console.error(`Discord login failed (attempt ${attempt}), retrying in 60s: ${error}`);
+            await sleep(60_000);
+        }
     }
 
     console.log("Initialized");
@@ -243,35 +248,170 @@ async function handleDiscordMessage(message) {
     }
 }
 
+// A datastore line that can never succeed (bad format, bad JSON): logged and skipped, not retried
+class MalformedLineError extends Error {}
+
 // Handle a line from server
 // Line is "save/request PlayerData name <raw>?"
 async function handleDatastoreLine(server, line) {
     const [ operation, category, name, ...jsonParts ] = line.split(" ");
 
-    if (category != "PlayerData") throw "Invalid Category";
-    if (operation != "save" && operation != "request") throw "Invalid Operation";
+    if (category != "PlayerData") throw new MalformedLineError("Invalid Category");
+    if (operation != "save" && operation != "request") throw new MalformedLineError("Invalid Operation");
+    if (!name) throw new MalformedLineError("Missing player name");
 
     if (operation == "request") {
-		let data = await playerData.findOne({ username: name });
-		if (data) {
-            console.log(`Found data for player ${name}: ${data}`);
-			delete data.username;
-			delete data._id;
-		} else {       
-            console.log(`No data loaded / found for ${server}, line ${line}`)
+        let data = await playerData.findOne({ username: name });
+        if (data) {
+            console.log(`Found data for player ${name}`);
+            delete data.username;
+            delete data._id;
+        } else {
+            console.log(`No data found for player ${name} on ${server}`);
             data = {"valid": true};
         }
 
-        let command = `/interface Datastore.ingest('request', 'PlayerData', '${ escapeString(name) }', '${ escapeString(JSON.stringify(data)) }')`;
-        console.log(`Sending command to ${server}: ${command}`);
-
-        await sendRcon(server, command);
+        await sendRcon(server, `/interface Datastore.ingest('request', 'PlayerData', '${ escapeString(name) }', '${ escapeString(JSON.stringify(data)) }')`);
     } else if (operation == "save") {
-        let data = JSON.parse(jsonParts.join(" "));
+        let data;
+        try {
+            data = JSON.parse(jsonParts.join(" "));
+        } catch (error) {
+            throw new MalformedLineError(`Invalid JSON: ${error.message}`);
+        }
+        if (typeof data !== "object" || data === null || Array.isArray(data)) throw new MalformedLineError("Saved data is not an object");
         data["username"] = name;
 
         console.log(`Saving data for player ${name}, ${jsonParts.join(" ")}`);
-		await playerData.replaceOne({ username: name }, data, { upsert: true });
+        await playerData.replaceOne({ username: name }, data, { upsert: true });
+    }
+}
+
+//
+// DATASTORE FILE
+//
+
+// The datastore file is read by position rather than tailed, and the position is kept on disk, so lines
+// written while the bot was down or restarting are read when it comes back instead of being lost.
+// Lines are handled one at a time in file order, so a player's save always lands before their next load.
+const DATASTORE_POLL_MS = 1000;
+const DATASTORE_RETRY_MS = 5000;
+const stateDirectory = settings["stateDirectory"] ?? path.join(__dirname, "state");
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+function positionFile(server) {
+    return path.join(stateDirectory, `${server.replace(/[^\w.-]+/g, "_")}.datastore.json`);
+}
+
+function loadPosition(server) {
+    try {
+        const position = JSON.parse(fs.readFileSync(positionFile(server), "utf8"));
+        if (Number.isInteger(position.offset) && position.offset >= 0) return position;
+    } catch (_) {}
+    return null;
+}
+
+// Written to a temporary file and renamed, so a crash mid-write can't leave a corrupt position
+function savePosition(server, position) {
+    fs.mkdirSync(stateDirectory, { recursive: true });
+    const file = positionFile(server);
+    fs.writeFileSync(`${file}.tmp`, JSON.stringify(position));
+    fs.renameSync(`${file}.tmp`, file);
+}
+
+// A request is stale if the same batch also holds a later save for that player: they have already
+// left, and answering would load old data into a player who is no longer there
+function isStaleRequest(lines, index) {
+    const [ operation, category, name ] = lines[index].split(" ");
+    if (operation != "request") return false;
+    for (let i = index + 1; i < lines.length; i++) {
+        const [ laterOperation, laterCategory, laterName ] = lines[i].split(" ");
+        if (laterOperation == "save" && laterCategory == category && laterName == name) return true;
+    }
+    return false;
+}
+
+// Saves are retried until they reach the database (holding back the lines after them, to keep the order);
+// a failed request is dropped, since the scenario stops waiting for it after a few seconds anyway
+async function handleDatastoreLineWithRetry(server, line) {
+    for (let attempt = 1; ; attempt++) {
+        try {
+            await handleDatastoreLine(server, line);
+            return;
+        } catch (error) {
+            if (error instanceof MalformedLineError) {
+                console.error(`Skipping malformed datastore line from ${server} (${error.message}): ${line}`);
+                return;
+            }
+            if (!line.startsWith("save ")) {
+                console.error(`Failed to handle datastore line from ${server}, not retrying: ${line}\n`, error);
+                return;
+            }
+            if (attempt === 1 || attempt % 12 === 0)
+                console.error(`Failed to save datastore line from ${server} (attempt ${attempt}), retrying every ${DATASTORE_RETRY_MS / 1000}s: ${line}\n`, error);
+            await sleep(DATASTORE_RETRY_MS);
+        }
+    }
+}
+
+async function watchDatastore(server, filename) {
+    console.log(`Starting datastore reader for ${server}: ${filename}`);
+    let position = loadPosition(server);
+    let missingLogged = false;
+
+    for (;;) {
+        try {
+            const stat = await fs.promises.stat(filename);
+            missingLogged = false;
+
+            if (!position) {
+                // First run for this server: skip the existing history rather than replaying all of it
+                position = { inode: stat.ino, offset: stat.size };
+                savePosition(server, position);
+                console.log(`No saved datastore position for ${server}, starting at the end of the file`);
+            } else if (position.inode !== stat.ino || stat.size < position.offset) {
+                // The file was replaced or truncated: everything in it is new
+                position = { inode: stat.ino, offset: 0 };
+                savePosition(server, position);
+                console.log(`Datastore file for ${server} was replaced or truncated, reading it from the start`);
+            }
+
+            if (stat.size > position.offset) {
+                const length = stat.size - position.offset;
+                const buffer = Buffer.alloc(length);
+                const handle = await fs.promises.open(filename, "r");
+                let bytesRead;
+                try {
+                    ({ bytesRead } = await handle.read(buffer, 0, length, position.offset));
+                } finally {
+                    await handle.close();
+                }
+
+                // Only complete lines; a partial last line is read again once its newline is written
+                const end = buffer.subarray(0, bytesRead).lastIndexOf(0x0a);
+                if (end >= 0) {
+                    const rawLines = buffer.subarray(0, end).toString("utf8").split("\n");
+                    const lines = rawLines.map(line => line.replace(/\r$/, ""));
+                    for (let i = 0; i < lines.length; i++) {
+                        if (lines[i]) {
+                            console.log(`Handling datastore line from ${server}: ${lines[i]}`);
+                            if (isStaleRequest(lines, i)) console.log(`Skipping stale request, the player has since left: ${lines[i]}`);
+                            else await handleDatastoreLineWithRetry(server, lines[i]);
+                        }
+                        position.offset += Buffer.byteLength(rawLines[i]) + 1;
+                        savePosition(server, position);
+                    }
+                }
+            }
+        } catch (error) {
+            if (error.code === "ENOENT") {
+                if (!missingLogged) console.error(`Datastore file for ${server} not found (${filename}), waiting for it`);
+                missingLogged = true;
+            } else {
+                console.error(`Datastore reader for ${server} failed, retrying:`, error);
+            }
+        }
+        await sleep(DATASTORE_POLL_MS);
     }
 }
 

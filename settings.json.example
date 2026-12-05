@@ -5,6 +5,7 @@
         "database": "custom_plugin is used on FJFF for legacy reasons",
         "collection": "playerData is used on FJFF for legacy reasons"
     },
+    "stateDirectory": "optional, default ./state: where the bot keeps how far it has read each datastore file, so it resumes there after a restart",
 
     "servers": {
         "FJFF All Welcome": {
