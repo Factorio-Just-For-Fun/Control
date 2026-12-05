@@ -139,6 +139,15 @@ async function main() {
         // Only scenario servers write a datastore file
         const data = settings["servers"][server];
         if (data["scenario"]) {
+            // Trimming renames the files the scenario writes, which needs write access to their folder
+            if (DATASTORE_ROTATE_BYTES > 0) {
+                const folder = path.dirname(data["datastore"]);
+                try {
+                    fs.accessSync(folder, fs.constants.W_OK);
+                } catch (error) {
+                    console.error(`No write access to ${folder} (${error.code ?? error}) for ${server}: datastore.out and moderation.out can't be trimmed and will keep growing`);
+                }
+            }
             watchDatastore(server, data["datastore"]);
             // The moderation feed goes to the console channel; it is written next to the datastore file unless a path is given
             if (data["consoleChannel"]) {
