@@ -194,8 +194,84 @@ function truncateForDiscord(text) {
     return text.slice(0, DISCORD_MESSAGE_LIMIT - suffix.length) + suffix;
 }
 
+//
+// PLAYER STATS
+//
+
+// Order and labels as in the scenario's config/statistics.lua display_order and locale/en/data.cfg
+const statLabels = [
+    ["Playtime", "Playtime"], ["AfkTime", "AFK Time"],
+    ["MapsPlayed", "Maps Played"], ["JoinCount", "Join Count"],
+    ["ChatMessages", "Messages"], ["CommandsUsed", "Commands"],
+    ["RocketsLaunched", "Rockets Launched"], ["ResearchCompleted", "Research Completed"],
+    ["MachinesBuilt", "Machines Built"], ["MachinesRemoved", "Machines Removed"],
+    ["TilesBuilt", "Tiles Placed"], ["TilesRemoved", "Tiles Removed"],
+    ["TreesDestroyed", "Trees Destroyed"], ["OreMined", "Ore Mined"],
+    ["ItemsCrafted", "Items Crafted"], ["ItemsPickedUp", "Items Picked Up"],
+    ["Kills", "Kills"], ["Deaths", "Deaths"],
+    ["DamageDealt", "Damage Dealt"], ["DistanceTravelled", "Distance Travelled"],
+    ["CapsulesUsed", "Capsules Used"], ["EntityRepaired", "Machines Repaired"],
+    ["DeconstructionPlannerUsed", "Decon Planner Used"], ["MapTagsMade", "Map Tags Created"],
+];
+const minuteStats = new Set(["Playtime", "AfkTime"]);
+
+function formatMinutes(minutes) {
+    const hours = Math.floor(minutes / 60);
+    return hours > 0 ? `${hours}h ${Math.round(minutes % 60)}m` : `${Math.round(minutes)}m`;
+}
+
+function formatStat(key, value) {
+    if (minuteStats.has(key)) return formatMinutes(value);
+    return Math.round(value).toLocaleString("en-US");
+}
+
+// Exact name first; Factorio names are case-sensitive, but Discord users rarely type the case right
+async function findPlayer(name) {
+    return await playerData.findOne({ username: name })
+        ?? await playerData.findOne({ username: name }, { collation: { locale: "en", strength: 2 } });
+}
+
+// ?stats <player> and ?playtime <player>; returns the reply, or null when the message is neither
+async function statsReply(content) {
+    const match = content.match(/^\?(stats|playtime)(?:\s+(\S+))?\s*$/i);
+    if (!match) return null;
+    const command = match[1].toLowerCase();
+    const name = match[2];
+    if (!name) return `Usage: \`?${command} <player>\``;
+
+    const doc = await findPlayer(name);
+    const stats = doc?.Statistics;
+    const shownName = `**${escapeForDiscord(doc?.username ?? name)}**`;
+    if (!doc) return `No saved data for ${shownName}.`;
+    if (!stats || typeof stats !== "object") return `${shownName} has no saved statistics (their data saving preference may exclude them).`;
+    const number = key => typeof stats[key] === "number" ? stats[key] : 0;
+
+    if (command == "playtime") {
+        const played = number("Playtime"), afk = number("AfkTime");
+        return `${shownName} has played ${formatMinutes(played)}, of which ${formatMinutes(afk)} AFK (${formatMinutes(Math.max(played - afk, 0))} active), over ${number("MapsPlayed")} map(s).`;
+    }
+    const lines = statLabels
+        .filter(([key]) => typeof stats[key] === "number")
+        .map(([key, label]) => `${label}: ${formatStat(key, stats[key])}`);
+    if (lines.length === 0) return `${shownName} has no saved statistics yet.`;
+    return `Statistics for ${shownName}:\n${codeBlock(lines.join("\n"))}`;
+}
+
 async function handleDiscordMessage(message) {
     if (message.author.bot) return;
+
+    // ?stats <player> / ?playtime <player>, from the saved player data
+    if (/^\?(stats|playtime)\b/i.test(message.content)) {
+        let reply;
+        try {
+            reply = await statsReply(message.content);
+        } catch (error) {
+            console.error(`Failed to look up stats for "${message.content}":`, error);
+            reply = "Could not read the player data right now.";
+        }
+        if (reply) await message.channel.send({ content: truncateForDiscord(reply), allowedMentions: { parse: [] } });
+        return;
+    }
 
     // Check if this is ?online
     if (message.content == "?online") {
