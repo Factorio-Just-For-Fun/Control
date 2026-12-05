@@ -363,14 +363,108 @@ async function handleDatastoreLineWithRetry(server, line) {
     }
 }
 
+// Read the complete lines of file from progress.offset onwards and handle them, saving the position after
+// each line. A partial last line is left for the next read, once its newline is written.
+async function readDatastoreLines(server, file, progress, position) {
+    const stat = await fs.promises.stat(file);
+    if (stat.size <= progress.offset) return stat;
+
+    const length = stat.size - progress.offset;
+    const buffer = Buffer.alloc(length);
+    const handle = await fs.promises.open(file, "r");
+    let bytesRead;
+    try {
+        ({ bytesRead } = await handle.read(buffer, 0, length, progress.offset));
+    } finally {
+        await handle.close();
+    }
+
+    const end = buffer.subarray(0, bytesRead).lastIndexOf(0x0a);
+    if (end < 0) return stat;
+    const rawLines = buffer.subarray(0, end).toString("utf8").split("\n");
+    const lines = rawLines.map(line => line.replace(/\r$/, ""));
+    for (let i = 0; i < lines.length; i++) {
+        if (lines[i]) {
+            console.log(`Handling datastore line from ${server}: ${lines[i]}`);
+            if (isStaleRequest(lines, i)) console.log(`Skipping stale request, the player has since left: ${lines[i]}`);
+            else await handleDatastoreLineWithRetry(server, lines[i]);
+        }
+        progress.offset += Buffer.byteLength(rawLines[i]) + 1;
+        savePosition(server, position);
+    }
+    return stat;
+}
+
+// Trimming: once everything is read and the file is over datastoreRotateBytes (default 1 MiB, 0 turns it
+// off), it is renamed to <file>.old and the scenario's next write creates a new file. The .old file keeps
+// being read, before the new one so the order holds, and is deleted only after the new file exists and
+// the old one has been read to the end for DATASTORE_ROTATE_SETTLE_MS. Should the game ever keep writing
+// to the renamed file, no new file appears and the .old file is simply read on and never deleted.
+const DATASTORE_ROTATE_BYTES = settings["datastoreRotateBytes"] ?? 1024 * 1024;
+const DATASTORE_ROTATE_SETTLE_MS = 10_000;
+
 async function watchDatastore(server, filename) {
     console.log(`Starting datastore reader for ${server}: ${filename}`);
+    const oldFilename = `${filename}.old`;
     let position = loadPosition(server);
     let missingLogged = false;
 
+    // A crash between the rename and saving the position leaves the .old file untracked: adopt it
+    if (position && !position.old) {
+        try {
+            const oldStat = fs.statSync(oldFilename);
+            if (oldStat.ino === position.inode) {
+                position.old = { inode: position.inode, offset: position.offset };
+                position.inode = null;
+                position.offset = 0;
+                savePosition(server, position);
+            }
+        } catch (_) {}
+    }
+    let rotationDisabled = DATASTORE_ROTATE_BYTES <= 0;
+
     for (;;) {
         try {
-            const stat = await fs.promises.stat(filename);
+            // Finish a file that was rotated out first
+            if (position?.old) {
+                const old = position.old;
+                let oldStat;
+                try {
+                    oldStat = await fs.promises.stat(oldFilename);
+                } catch (error) {
+                    if (error.code !== "ENOENT") throw error;
+                }
+                if (!oldStat || oldStat.ino !== old.inode) {
+                    // gone (or replaced by something else): nothing left to read from it
+                    delete position.old;
+                    savePosition(server, position);
+                } else {
+                    oldStat = await readDatastoreLines(server, oldFilename, old, position);
+                    const newExists = fs.existsSync(filename);
+                    if (newExists && !old.newSeenAt) {
+                        old.newSeenAt = Date.now();
+                        savePosition(server, position);
+                    }
+                    if (newExists && old.offset >= oldStat.size && Date.now() - old.newSeenAt >= DATASTORE_ROTATE_SETTLE_MS) {
+                        await fs.promises.unlink(oldFilename);
+                        delete position.old;
+                        savePosition(server, position);
+                        console.log(`Trimmed the datastore file for ${server}`);
+                    }
+                }
+            }
+
+            let stat;
+            try {
+                stat = await fs.promises.stat(filename);
+            } catch (error) {
+                // expected after a rotation, until the scenario writes its next line
+                if (error.code === "ENOENT" && position?.old) {
+                    await sleep(DATASTORE_POLL_MS);
+                    continue;
+                }
+                throw error;
+            }
             missingLogged = false;
 
             if (!position) {
@@ -379,37 +473,27 @@ async function watchDatastore(server, filename) {
                 savePosition(server, position);
                 console.log(`No saved datastore position for ${server}, starting at the end of the file`);
             } else if (position.inode !== stat.ino || stat.size < position.offset) {
-                // The file was replaced or truncated: everything in it is new
-                position = { inode: stat.ino, offset: 0 };
+                // A new file (after a rotation), or the file was replaced or truncated: everything in it is new
+                if (position.inode !== null) console.log(`Datastore file for ${server} was replaced or truncated, reading it from the start`);
+                position.inode = stat.ino;
+                position.offset = 0;
                 savePosition(server, position);
-                console.log(`Datastore file for ${server} was replaced or truncated, reading it from the start`);
             }
 
-            if (stat.size > position.offset) {
-                const length = stat.size - position.offset;
-                const buffer = Buffer.alloc(length);
-                const handle = await fs.promises.open(filename, "r");
-                let bytesRead;
-                try {
-                    ({ bytesRead } = await handle.read(buffer, 0, length, position.offset));
-                } finally {
-                    await handle.close();
-                }
+            stat = await readDatastoreLines(server, filename, position, position);
 
-                // Only complete lines; a partial last line is read again once its newline is written
-                const end = buffer.subarray(0, bytesRead).lastIndexOf(0x0a);
-                if (end >= 0) {
-                    const rawLines = buffer.subarray(0, end).toString("utf8").split("\n");
-                    const lines = rawLines.map(line => line.replace(/\r$/, ""));
-                    for (let i = 0; i < lines.length; i++) {
-                        if (lines[i]) {
-                            console.log(`Handling datastore line from ${server}: ${lines[i]}`);
-                            if (isStaleRequest(lines, i)) console.log(`Skipping stale request, the player has since left: ${lines[i]}`);
-                            else await handleDatastoreLineWithRetry(server, lines[i]);
-                        }
-                        position.offset += Buffer.byteLength(rawLines[i]) + 1;
-                        savePosition(server, position);
-                    }
+            // Rotate once caught up with a large file (and not still finishing an earlier rotation)
+            if (!rotationDisabled && !position.old && position.offset === stat.size && stat.size >= DATASTORE_ROTATE_BYTES) {
+                try {
+                    await fs.promises.rename(filename, oldFilename);
+                    position.old = { inode: stat.ino, offset: position.offset };
+                    position.inode = null;
+                    position.offset = 0;
+                    savePosition(server, position);
+                    console.log(`Rotating the datastore file for ${server} (${stat.size} bytes)`);
+                } catch (error) {
+                    rotationDisabled = true;
+                    console.error(`Cannot rename ${filename} to trim it (${error.code ?? error}); it will keep growing`);
                 }
             }
         } catch (error) {
