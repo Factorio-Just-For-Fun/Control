@@ -137,8 +137,15 @@ async function main() {
     // File watchers start before Discord, so player data keeps flowing when Discord is down
     for (let server in settings["servers"]) {
         // Only scenario servers write a datastore file
-        if (settings["servers"][server]["scenario"])
-            watchDatastore(server, settings["servers"][server]["datastore"]);
+        const data = settings["servers"][server];
+        if (data["scenario"]) {
+            watchDatastore(server, data["datastore"]);
+            // The moderation feed is written next to the datastore file unless a path is given
+            if (data["moderationChannel"]) {
+                const moderationFile = data["moderation"] ?? path.join(path.dirname(data["datastore"]), "moderation.out");
+                watchLineFile(server, "moderation", moderationFile, (lines, i) => handleModerationLine(server, lines[i]));
+            }
+        }
         fileUpdateWatcher(settings["servers"][server]["log"], line => handleConsoleOutputLine(server, line));
     }
 
@@ -308,22 +315,23 @@ const DATASTORE_RETRY_MS = 5000;
 const stateDirectory = settings["stateDirectory"] ?? path.join(__dirname, "state");
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-function positionFile(server) {
-    return path.join(stateDirectory, `${server.replace(/[^\w.-]+/g, "_")}.datastore.json`);
+// One position file per server and kind of file read, e.g. "FJFF_All_Welcome.datastore.json"
+function positionFile(key) {
+    return path.join(stateDirectory, `${key.replace(/[^\w.-]+/g, "_")}.json`);
 }
 
-function loadPosition(server) {
+function loadPosition(key) {
     try {
-        const position = JSON.parse(fs.readFileSync(positionFile(server), "utf8"));
+        const position = JSON.parse(fs.readFileSync(positionFile(key), "utf8"));
         if (Number.isInteger(position.offset) && position.offset >= 0) return position;
     } catch (_) {}
     return null;
 }
 
 // Written to a temporary file and renamed, so a crash mid-write can't leave a corrupt position
-function savePosition(server, position) {
+function savePosition(key, position) {
     fs.mkdirSync(stateDirectory, { recursive: true });
-    const file = positionFile(server);
+    const file = positionFile(key);
     fs.writeFileSync(`${file}.tmp`, JSON.stringify(position));
     fs.renameSync(`${file}.tmp`, file);
 }
@@ -363,9 +371,9 @@ async function handleDatastoreLineWithRetry(server, line) {
     }
 }
 
-// Read the complete lines of file from progress.offset onwards and handle them, saving the position after
-// each line. A partial last line is left for the next read, once its newline is written.
-async function readDatastoreLines(server, file, progress, position) {
+// Read the complete lines of file from progress.offset onwards and pass each to handleLine(lines, index),
+// saving the position after each line. A partial last line is left for the next read, once its newline is written.
+async function readLines(key, file, progress, position, handleLine) {
     const stat = await fs.promises.stat(file);
     if (stat.size <= progress.offset) return stat;
 
@@ -384,13 +392,9 @@ async function readDatastoreLines(server, file, progress, position) {
     const rawLines = buffer.subarray(0, end).toString("utf8").split("\n");
     const lines = rawLines.map(line => line.replace(/\r$/, ""));
     for (let i = 0; i < lines.length; i++) {
-        if (lines[i]) {
-            console.log(`Handling datastore line from ${server}: ${lines[i]}`);
-            if (isStaleRequest(lines, i)) console.log(`Skipping stale request, the player has since left: ${lines[i]}`);
-            else await handleDatastoreLineWithRetry(server, lines[i]);
-        }
+        if (lines[i]) await handleLine(lines, i);
         progress.offset += Buffer.byteLength(rawLines[i]) + 1;
-        savePosition(server, position);
+        savePosition(key, position);
     }
     return stat;
 }
@@ -403,10 +407,13 @@ async function readDatastoreLines(server, file, progress, position) {
 const DATASTORE_ROTATE_BYTES = settings["datastoreRotateBytes"] ?? 1024 * 1024;
 const DATASTORE_ROTATE_SETTLE_MS = 10_000;
 
-async function watchDatastore(server, filename) {
-    console.log(`Starting datastore reader for ${server}: ${filename}`);
+// Read filename (written by the scenario) as described above, passing each line to handleLine(lines, index).
+// kind names the file in logs and in the position file.
+async function watchLineFile(server, kind, filename, handleLine) {
+    console.log(`Starting ${kind} reader for ${server}: ${filename}`);
+    const key = `${server}.${kind}`;
     const oldFilename = `${filename}.old`;
-    let position = loadPosition(server);
+    let position = loadPosition(key);
     let missingLogged = false;
 
     // A crash between the rename and saving the position leaves the .old file untracked: adopt it
@@ -417,7 +424,7 @@ async function watchDatastore(server, filename) {
                 position.old = { inode: position.inode, offset: position.offset };
                 position.inode = null;
                 position.offset = 0;
-                savePosition(server, position);
+                savePosition(key, position);
             }
         } catch (_) {}
     }
@@ -437,19 +444,19 @@ async function watchDatastore(server, filename) {
                 if (!oldStat || oldStat.ino !== old.inode) {
                     // gone (or replaced by something else): nothing left to read from it
                     delete position.old;
-                    savePosition(server, position);
+                    savePosition(key, position);
                 } else {
-                    oldStat = await readDatastoreLines(server, oldFilename, old, position);
+                    oldStat = await readLines(key, oldFilename, old, position, handleLine);
                     const newExists = fs.existsSync(filename);
                     if (newExists && !old.newSeenAt) {
                         old.newSeenAt = Date.now();
-                        savePosition(server, position);
+                        savePosition(key, position);
                     }
                     if (newExists && old.offset >= oldStat.size && Date.now() - old.newSeenAt >= DATASTORE_ROTATE_SETTLE_MS) {
                         await fs.promises.unlink(oldFilename);
                         delete position.old;
-                        savePosition(server, position);
-                        console.log(`Trimmed the datastore file for ${server}`);
+                        savePosition(key, position);
+                        console.log(`Trimmed the ${kind} file for ${server}`);
                     }
                 }
             }
@@ -470,17 +477,17 @@ async function watchDatastore(server, filename) {
             if (!position) {
                 // First run for this server: skip the existing history rather than replaying all of it
                 position = { inode: stat.ino, offset: stat.size };
-                savePosition(server, position);
-                console.log(`No saved datastore position for ${server}, starting at the end of the file`);
+                savePosition(key, position);
+                console.log(`No saved ${kind} position for ${server}, starting at the end of the file`);
             } else if (position.inode !== stat.ino || stat.size < position.offset) {
                 // A new file (after a rotation), or the file was replaced or truncated: everything in it is new
-                if (position.inode !== null) console.log(`Datastore file for ${server} was replaced or truncated, reading it from the start`);
+                if (position.inode !== null) console.log(`${kind} file for ${server} was replaced or truncated, reading it from the start`);
                 position.inode = stat.ino;
                 position.offset = 0;
-                savePosition(server, position);
+                savePosition(key, position);
             }
 
-            stat = await readDatastoreLines(server, filename, position, position);
+            stat = await readLines(key, filename, position, position, handleLine);
 
             // Rotate once caught up with a large file (and not still finishing an earlier rotation)
             if (!rotationDisabled && !position.old && position.offset === stat.size && stat.size >= DATASTORE_ROTATE_BYTES) {
@@ -489,8 +496,8 @@ async function watchDatastore(server, filename) {
                     position.old = { inode: stat.ino, offset: position.offset };
                     position.inode = null;
                     position.offset = 0;
-                    savePosition(server, position);
-                    console.log(`Rotating the datastore file for ${server} (${stat.size} bytes)`);
+                    savePosition(key, position);
+                    console.log(`Rotating the ${kind} file for ${server} (${stat.size} bytes)`);
                 } catch (error) {
                     rotationDisabled = true;
                     console.error(`Cannot rename ${filename} to trim it (${error.code ?? error}); it will keep growing`);
@@ -498,13 +505,74 @@ async function watchDatastore(server, filename) {
             }
         } catch (error) {
             if (error.code === "ENOENT") {
-                if (!missingLogged) console.error(`Datastore file for ${server} not found (${filename}), waiting for it`);
+                if (!missingLogged) console.error(`${kind} file for ${server} not found (${filename}), waiting for it`);
                 missingLogged = true;
             } else {
-                console.error(`Datastore reader for ${server} failed, retrying:`, error);
+                console.error(`${kind} reader for ${server} failed, retrying:`, error);
             }
         }
         await sleep(DATASTORE_POLL_MS);
+    }
+}
+
+async function watchDatastore(server, filename) {
+    return watchLineFile(server, "datastore", filename, async (lines, i) => {
+        console.log(`Handling datastore line from ${server}: ${lines[i]}`);
+        if (isStaleRequest(lines, i)) console.log(`Skipping stale request, the player has since left: ${lines[i]}`);
+        else await handleDatastoreLineWithRetry(server, lines[i]);
+    });
+}
+
+//
+// MODERATION FEED
+//
+
+// The scenario appends one JSON object per line to ext/moderation.out: {event, player, by, reason?, tick}
+const MODERATION_RETRY_MS = 30_000;
+const automaticActors = {
+    "<reports>": "the report threshold",
+    "<protection>": "entity protection",
+    "<Server>": "the server console",
+};
+
+function formatModerationEvent(server, entry) {
+    const name = text => `**${escapeForDiscord(String(text ?? "?"))}**`;
+    const by = automaticActors[entry.by] ?? name(entry.by);
+    const reason = entry.reason ? `: ${escapeForDiscord(String(entry.reason))}` : "";
+    // with several servers the channel may be shared, so say which one
+    const where = Object.keys(settings["servers"]).length > 1 ? ` (${escapeForDiscord(server)})` : "";
+    switch (entry.event) {
+        case "report": return `:triangular_flag_on_post: | ${name(entry.player)} was reported by ${by}${reason}${where}`;
+        case "jail": return `:lock: | ${name(entry.player)} was jailed by ${by}${reason}${where}`;
+        case "unjail": return `:unlock: | ${name(entry.player)} was unjailed by ${by}${where}`;
+        default: return null;
+    }
+}
+
+// Posts are retried until Discord takes them, holding back the lines after them so the order holds
+async function handleModerationLine(server, line) {
+    let entry;
+    try {
+        entry = JSON.parse(line);
+    } catch (error) {
+        console.error(`Skipping malformed moderation line from ${server}: ${line}`);
+        return;
+    }
+    const content = formatModerationEvent(server, entry);
+    if (!content) {
+        console.error(`Skipping unknown moderation event from ${server}: ${line}`);
+        return;
+    }
+    for (let attempt = 1; ; attempt++) {
+        try {
+            const channel = await discordClient.channels.fetch(settings["servers"][server]["moderationChannel"]);
+            await channel.send({ content: truncateForDiscord(content), allowedMentions: { parse: [] } });
+            return;
+        } catch (error) {
+            if (attempt === 1 || attempt % 10 === 0)
+                console.error(`Could not post a moderation event for ${server} (attempt ${attempt}), retrying every ${MODERATION_RETRY_MS / 1000}s: ${error}`);
+            await sleep(MODERATION_RETRY_MS);
+        }
     }
 }
 
