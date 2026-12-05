@@ -134,6 +134,9 @@ async function main() {
             console.error(`Initial RCon connection to ${server} failed, will retry on demand: ${error}`));
     }
 
+    if (!consoleAllowlistSet)
+        console.error("consoleAllowedRoles and consoleAllowedUsers are not set: anyone who can post in a console channel can run any command");
+
     // File watchers start before Discord, so player data keeps flowing when Discord is down
     for (let server in settings["servers"]) {
         // Only scenario servers write a datastore file
@@ -240,8 +243,34 @@ async function findPlayer(name) {
         ?? await playerData.findOne({ username: name }, { collation: { locale: "en", strength: 2 } });
 }
 
-// ?stats <player> and ?playtime <player>; returns the reply, or null when the message is neither
+// A stat named by key or label, any case, spaces ignored ("kills", "ore mined", "OreMined"), plus short aliases
+const statAliases = { time: "Playtime", afk: "AfkTime", maps: "MapsPlayed", joins: "JoinCount", distance: "DistanceTravelled", damage: "DamageDealt" };
+function resolveStat(text) {
+    const wanted = text.toLowerCase().replace(/\s+/g, "");
+    if (statAliases[wanted]) return statLabels.find(([key]) => key == statAliases[wanted]);
+    return statLabels.find(([key, label]) => key.toLowerCase() == wanted || label.toLowerCase().replace(/\s+/g, "") == wanted);
+}
+
+const TOP_COUNT = 10;
+
+// ?top [stat]: the players with the highest saved value of a stat (playtime by default)
+async function topReply(argument) {
+    const stat = resolveStat(argument || "Playtime");
+    if (!stat) return `Unknown statistic. Try one of: ${statLabels.map(([, label]) => `\`${label}\``).join(", ")}`;
+    const [key, label] = stat;
+    const field = `Statistics.${key}`;
+    const docs = await playerData.find({ [field]: { $type: "number", $gt: 0 } }, { projection: { username: 1, [field]: 1 } })
+        .sort({ [field]: -1 }).limit(TOP_COUNT).toArray();
+    if (docs.length === 0) return `Nobody has any saved ${label} yet.`;
+    const lines = docs.map((doc, index) => `${String(index + 1).padStart(2)}. ${doc.username}: ${formatStat(key, doc.Statistics[key])}`);
+    return `Top ${docs.length} by ${label}:\n${codeBlock(lines.join("\n"))}`;
+}
+
+// ?stats <player>, ?playtime <player> and ?top [stat]; returns the reply, or null when the message is none of them
 async function statsReply(content) {
+    const top = content.match(/^\?top(?:\s+(.+?))?\s*$/i);
+    if (top) return topReply(top[1]);
+
     const match = content.match(/^\?(stats|playtime)(?:\s+(\S+))?\s*$/i);
     if (!match) return null;
     const command = match[1].toLowerCase();
@@ -266,11 +295,23 @@ async function statsReply(content) {
     return `Statistics for ${shownName}:\n${codeBlock(lines.join("\n"))}`;
 }
 
+// Who may run commands in a console channel: anyone with a role in consoleAllowedRoles or an id in
+// consoleAllowedUsers. With neither set, channel permissions are the only gate (warned about at startup).
+const consoleAllowedRoles = settings["consoleAllowedRoles"] ?? [];
+const consoleAllowedUsers = settings["consoleAllowedUsers"] ?? [];
+const consoleAllowlistSet = consoleAllowedRoles.length > 0 || consoleAllowedUsers.length > 0;
+
+function mayUseConsole(message) {
+    if (!consoleAllowlistSet) return true;
+    if (consoleAllowedUsers.includes(message.author.id)) return true;
+    return message.member?.roles.cache.some(role => consoleAllowedRoles.includes(role.id)) ?? false;
+}
+
 async function handleDiscordMessage(message) {
     if (message.author.bot) return;
 
-    // ?stats <player> / ?playtime <player>, from the saved player data
-    if (/^\?(stats|playtime)\b/i.test(message.content)) {
+    // ?stats <player> / ?playtime <player> / ?top [stat], from the saved player data
+    if (/^\?(stats|playtime|top)\b/i.test(message.content)) {
         let reply;
         try {
             reply = await statsReply(message.content);
@@ -332,7 +373,14 @@ async function handleDiscordMessage(message) {
                 const flat = s => s.replace(/[\r\n]+/g, " ");
                 command = `${ DISCORD_CHAT_PREFIX } ${ flat(gameName) }: ${ flat(gameText) }[/color]`;
             }
-            await sendRcon(server, command);
+            try {
+                await sendRcon(server, command);
+            } catch (error) {
+                // Keep the message and mark it, so the sender knows the game never got it
+                console.error(`Chat message ${message.id} did not reach ${server}: ${error}`);
+                await message.react("❌").catch(reactError => console.error(`Could not react to ${message.id}: ${reactError}`));
+                return;
+            }
 
             // Re-post including attachments; only delete the original once the re-post succeeded,
             // so nothing is lost if the upload fails (e.g. file too large for the bot)
@@ -347,6 +395,11 @@ async function handleDiscordMessage(message) {
         } else if (data["consoleChannel"] == message.channelId) {
             console.log(`Handling console message by ${message.author.displayName} (${message.author.id}) for server ${server}: ${message.content}`);
             if (!message.content) return;
+            if (!mayUseConsole(message)) {
+                console.error(`Refused console command from ${message.author.displayName} (${message.author.id}), not in the console allowlist: ${message.content}`);
+                await message.react("⛔").catch(error => console.error(`Could not react to ${message.id}: ${error}`));
+                return;
+            }
 
             // Run Command
             console.log(`Running command: ${message.content}`);

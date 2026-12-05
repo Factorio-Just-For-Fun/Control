@@ -5,6 +5,8 @@
         "database": "custom_plugin is used on FJFF for legacy reasons",
         "collection": "playerData is used on FJFF for legacy reasons"
     },
+    "consoleAllowedRoles": ["Discord role ids whose members may run commands in a console channel, e.g. 123456789012345678"],
+    "consoleAllowedUsers": ["Discord user ids that may run commands in a console channel; with neither list set, anyone who can post there can"],
     "stateDirectory": "optional, default ./state: where the bot keeps how far it has read each datastore file, so it resumes there after a restart",
     "datastoreRotateBytes": "optional, default 1048576: once read, a datastore file this large is renamed to <file>.old and deleted after the scenario starts a new one; 0 keeps it growing. Needs write access to the datastore folder",
 
