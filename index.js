@@ -5,7 +5,7 @@
 //
 
 // NPM
-const { Client, GatewayIntentBits } = require('discord.js');
+const { Client, GatewayIntentBits, escapeMarkdown } = require('discord.js');
 const { MongoClient } = require("mongodb");
 const { Rcon } = require("rcon-client");
 const { Tail } = require('tail');
@@ -38,14 +38,38 @@ const discordClient = new Client({ intents: [ GatewayIntentBits.GuildMessages, G
 // Quotes are emitted as 3-digit decimal escapes, never as a literal " — the scenario's command
 // parser (e.g. /interface) groups "..." itself before Lua runs, which mangles \" into "\ ".
 // Always 3 digits so a following digit can't be read as part of the escape.
+// Whitespace is escaped too: the same parser splits its input into words and joins them back with
+// single spaces, so a literal run of spaces, a tab or a form feed would otherwise not survive /interface.
 function escapeString(content) {
     return content
         .replace(/\\/g, "\\\\")
         .replace(/"/g, "\\034")
         .replace(/'/g, "\\039")
         .replace(/\0/g, "\\000")
+        .replace(/ /g, "\\032")
+        .replace(/\t/g, "\\t")
+        .replace(/\v/g, "\\v")
+        .replace(/\f/g, "\\f")
         .replace(/\n/g, "\\n")
         .replace(/\r/g, "\\r");
+}
+
+// Remove Factorio rich text tags ([color=red], [/font], [gps=1,2], [img=item/iron-plate], ...) so text
+// relayed from Discord can't restyle itself or pose as a staff or server message in game.
+// Same rule as the scenario's sanitize_chat_string; repeats so nested input can't reassemble a tag.
+function stripRichText(text) {
+    let previous;
+    do {
+        previous = text;
+        text = text.replace(/\[\/?[\w-]+=[^\]]*\]/g, "").replace(/\[\/?[\w-]+\]/g, "");
+    } while (text !== previous);
+    return text;
+}
+
+// Game text shown in Discord: no markdown, so player chat can't post masked links, spoilers or headings
+// Every [ is escaped: escapeMarkdown's maskedLink option only escapes the first [...](...) on a line
+function escapeForDiscord(text) {
+    return escapeMarkdown(text, { heading: true, bulletedList: true, numberedList: true }).replace(/\[/g, "\\[");
 }
 
 // One client per server. rcon-client 5 connects on the first command, reconnects with backoff by
@@ -174,8 +198,9 @@ async function handleDiscordMessage(message) {
             const attachments = [...message.attachments.values()];
             if (!message.content && attachments.length === 0) return; // e.g. sticker-only; nothing to relay
 
-            // Send Message
-            let gameText = message.content;
+            // Send Message: mentions and custom emoji as readable text, and no Factorio rich text
+            const gameName = stripRichText(displayName);
+            let gameText = stripRichText(message.cleanContent);
             if (attachments.length > 0) {
                 const note = `[${attachments.length} attachment(s) on Discord]`;
                 gameText = gameText ? `${gameText} ${note}` : note;
@@ -183,13 +208,13 @@ async function handleDiscordMessage(message) {
             let command;
             if (data["scenario"]) {
                 // Scenario servers: print via Lua (escaped, since it's inside a Lua string)
-                command = `/${luaCommand} game.print('[color=#7289DA][Discord] ${ escapeString(displayName) }: ${ escapeString(gameText) }[/color]')`;
+                command = `/${luaCommand} game.print('[color=#7289DA][Discord] ${ escapeString(gameName) }: ${ escapeString(gameText) }[/color]')`;
             } else {
                 // Vanilla servers: plain RCON text is sent as server chat, so no /sc (which would disable achievements).
                 // Not Lua, so no Lua escaping; flatten newlines since one RCON packet = one chat line.
                 // Always starts with "[color", so user text can never turn this into a /command.
                 const flat = s => s.replace(/[\r\n]+/g, " ");
-                command = `${ DISCORD_CHAT_PREFIX } ${ flat(displayName) }: ${ flat(gameText) }[/color]`;
+                command = `${ DISCORD_CHAT_PREFIX } ${ flat(gameName) }: ${ flat(gameText) }[/color]`;
             }
             await sendRcon(server, command);
 
@@ -273,20 +298,23 @@ async function handleConsoleOutputLine(server, line) {
     // On vanilla servers our relayed Discord chat shows up in the log as server chat; don't echo it back
     if (!settings["servers"][server]["scenario"] && content.startsWith(`<server>: ${DISCORD_CHAT_PREFIX}`)) return;
     
+    // Player-written text: no markdown, and short enough for Discord (a longer post is rejected outright)
+    content = escapeForDiscord(content);
+
     if (parts[2] in prefixes) {
-        let message = `:${prefixes[parts[2]]}: | ${content}`;
+        let message = truncateForDiscord(`:${prefixes[parts[2]]}: | ${content}`);
 
         let channel = await discordClient.channels.fetch(settings["servers"][server]["chatChannel"]);
         await channel.send({ content: message, allowedMentions: { parse: [] } });
     } else if (exp.test(parts[2])) {
-        let message = `${parts[2]} | ${content}`;
+        let message = truncateForDiscord(`${parts[2]} | ${content}`);
 
         let channel = await discordClient.channels.fetch(settings["servers"][server]["consoleChannel"]);
         await channel.send({ content: message, allowedMentions: { parse: [] } });
 
         if (parts[2] in alsoToChat) {
             // "<script>" is how Factorio names a kick made by the scenario (e.g. the AFK kick)
-            let chatMessage = `:${alsoToChat[parts[2]]}: | ${content.replace("by <script>", "by the server")}`;
+            let chatMessage = truncateForDiscord(`:${alsoToChat[parts[2]]}: | ${content.replace("by <script>", "by the server")}`);
 
             let chatChannel = await discordClient.channels.fetch(settings["servers"][server]["chatChannel"]);
             await chatChannel.send({ content: chatMessage, allowedMentions: { parse: [] } });
