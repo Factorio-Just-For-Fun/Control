@@ -117,6 +117,15 @@ async function sendRcon(server, command, options) {
 }
 
 async function main() {
+    // Create the datastore position folder now, so a missing or read-only mount shows up at startup
+    try {
+        fs.mkdirSync(stateDirectory, { recursive: true });
+        fs.accessSync(stateDirectory, fs.constants.W_OK);
+        console.log(`Datastore positions are kept in ${stateDirectory}`);
+    } catch (error) {
+        console.error(`Cannot create or write ${stateDirectory} (${error.code ?? error}); datastore lines will be read but their position can't be saved, so a restart may skip or repeat them`);
+    }
+
     // RCon clients: one connect attempt each so a wrong host or password shows up in the startup log.
     // Not awaited: the client reconnects by itself, and nothing below should wait on a game server.
     for (let server in settings["servers"]) {
