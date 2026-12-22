@@ -1,0 +1,30 @@
+name: Test
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      # test/contract.test.js runs the scenario's real code against the bot
+      - uses: actions/checkout@v7
+        with:
+          repository: Factorio-Just-For-Fun/scenario
+          path: scenario
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 23 # what the panel container runs
+
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends lua5.3
+
+      - run: npm ci
+
+      - run: npm test
+        env:
+          SCENARIO_DIR: ${{ github.workspace }}/scenario
+          LUA: lua5.3

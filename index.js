@@ -18,7 +18,8 @@ const path = require('path');
 // Load Settings
 //
 
-const settings = require("./settings.json");
+// The tests load this file with their own settings, and with CONTROL_TEST set so that nothing is started
+const settings = require(process.env.CONTROL_SETTINGS ?? "./settings.json");
 const luaCommand = 'sc';
 
 //
@@ -812,10 +813,17 @@ function fileUpdateWatcher(filename, handler) {
     });
 }
 
-// Last-resort safety net: log instead of letting Node exit on a stray rejection
-process.on("unhandledRejection", error => console.error("Unhandled promise rejection:", error));
+if (process.env.CONTROL_TEST) {
+    module.exports = {
+        rcons, playerData, escapeString, statLabels, formatModerationEvent,
+        handleDatastoreLine, handleDatastoreLineWithRetry, isStaleRequest, watchDatastore,
+    };
+} else {
+    // Last-resort safety net: log instead of letting Node exit on a stray rejection
+    process.on("unhandledRejection", error => console.error("Unhandled promise rejection:", error));
 
-main().catch(error => {
-    console.error("Fatal error during startup:", error);
-    process.exit(1);
-});
+    main().catch(error => {
+        console.error("Fatal error during startup:", error);
+        process.exit(1);
+    });
+}

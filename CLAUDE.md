@@ -24,11 +24,14 @@ What it does, per server in `settings.json`:
 npm install
 cp settings.json.example settings.json   # then fill in real values; never commit it
 node index.js
-node --check index.js                    # syntax check; there are no tests (npm test is a stub)
+npm test                                 # datastore tests, and the contract check with the scenario
 ```
 
-Running it locally needs a Discord token, MongoDB and RCON access, so most
-changes can only be checked by syntax and reading. `settings.json.example`
+`test/bot.js` loads `index.js` with made-up settings and fakes for RCON and
+MongoDB. `test/contract.test.js` runs the scenario's real code (`lua` and
+`../scenario/tests/contract.lua`) against the bot, so a format that changes in
+one repo only fails here and in CI. Discord handling has no tests, and running
+the bot needs a Discord token, MongoDB and RCON access. `settings.json.example`
 documents every key.
 
 ## settings.json
