@@ -424,6 +424,12 @@ async function handleDiscordMessage(message) {
 // A datastore line that can never succeed (bad format, bad JSON): logged and skipped, not retried
 class MalformedLineError extends Error {}
 
+// The scenario answered an ingest command with something else than success, so nothing was loaded
+class RefusedAnswerError extends Error {}
+
+// What every scenario command that worked ends its reply with (command-ran in the scenario's locale/en/expcore.cfg)
+const COMMAND_SUCCESS = "Command Complete";
+
 // Handle a line from server
 // Line is "save/request PlayerData name <raw>?"
 async function handleDatastoreLine(server, line) {
@@ -444,7 +450,8 @@ async function handleDatastoreLine(server, line) {
             data = {"valid": true};
         }
 
-        await sendRcon(server, `/interface Datastore.ingest('request', 'PlayerData', '${ escapeString(name) }', '${ escapeString(JSON.stringify(data)) }')`);
+        const reply = await sendRcon(server, `/interface Datastore.ingest('request', 'PlayerData', '${ escapeString(name) }', '${ escapeString(JSON.stringify(data)) }')`);
+        if (!String(reply).includes(COMMAND_SUCCESS)) throw new RefusedAnswerError(`the scenario refused the answer: ${String(reply).trim() || "empty reply"}`);
     } else if (operation == "save") {
         let data;
         try {
