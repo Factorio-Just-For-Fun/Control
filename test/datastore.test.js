@@ -1,6 +1,6 @@
 "use strict";
 
-const { test, beforeEach } = require("node:test");
+const { test, after, beforeEach } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("fs");
 const path = require("path");
@@ -113,3 +113,17 @@ test("PD-006: a request is answered with a save another server's reader has not 
     fs.unlinkSync(`${filename}.old`);
     bot.datastoreReaders.clear();
 });
+
+test("PD-014: starting without a saved position reports the lines it skips, and reads new ones", async () => {
+    const filename = path.join(directory, "A", "datastore.out");
+    fs.writeFileSync(filename, 'save PlayerData Skipped {"Settings":{}}\n');
+    bot.watchDatastore("A", filename); // runs until the test process ends
+    const until = async condition => { while (!condition()) await new Promise(resolve => setTimeout(resolve, 20)); };
+    await until(() => logged.length > 0);
+    assert.match(logged[0], /No saved datastore position for A .*skipping the 40 bytes/);
+    fs.appendFileSync(filename, 'save PlayerData Someone {"Settings":{}}\n');
+    await until(() => documents.has("Someone"));
+    assert.ok(!documents.has("Skipped"));
+});
+
+after(() => setImmediate(() => process.exit()));

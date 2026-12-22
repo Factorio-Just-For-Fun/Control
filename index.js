@@ -691,7 +691,11 @@ async function watchLineFile(server, kind, filename, handleLine) {
                 // First run for this server: skip the existing history rather than replaying all of it
                 position = { inode: stat.ino, offset: stat.size };
                 savePosition(key, position);
-                console.log(`No saved ${kind} position for ${server}, starting at the end of the file`);
+                if (stat.size > 0) {
+                    console.error(`No saved ${kind} position for ${server} in ${stateDirectory}: skipping the ${stat.size} bytes already in ${filename}. ` +
+                        "This is normal the first time the bot runs for a server. Otherwise the position was lost (was the folder replaced by a deploy, " +
+                        "or the server renamed?) and lines written while the bot was down, such as player saves, are not handled");
+                }
             } else if (position.inode !== stat.ino || stat.size < position.offset) {
                 // A new file (after a rotation), or the file was replaced or truncated: everything in it is new
                 if (position.inode !== null) console.log(`${kind} file for ${server} was replaced or truncated, reading it from the start`);
