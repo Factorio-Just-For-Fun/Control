@@ -57,9 +57,9 @@ documents every key.
   diff the deployed files against the repo before uploading anything.
   For the procedure, see the fjff-deploy skill.
 - Egg quirk: the startup script always runs `ts-node --esm` (its `*.js` check
-  never matches), which is why `typescript` and `ts-node` are pinned. Note:
-  commit fecca07 removed both from package.json as unused; restore the pins
-  before the next deploy unless the startup command has been fixed.
+  never matches), which is why `typescript` and `ts-node` are pinned in
+  `devDependencies`. Nothing in the repo uses them; keep them anyway, or the bot
+  won't start on the panel.
 - The egg's `NODE_PACKAGES` makes every boot `npm install` discord.js, mongodb,
   rcon-client and tail, which rewrites their ranges in the container's
   package.json. Don't treat that drift as a repo change.
