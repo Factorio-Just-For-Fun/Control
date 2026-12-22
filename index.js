@@ -216,14 +216,14 @@ const statLabels = [
     ["Playtime", "Playtime"], ["AfkTime", "AFK Time"],
     ["MapsPlayed", "Maps Played"], ["JoinCount", "Join Count"],
     ["ChatMessages", "Messages"], ["CommandsUsed", "Commands"],
-    ["RocketsLaunched", "Rockets Launched"], ["ResearchCompleted", "Research Completed"],
-    ["MachinesBuilt", "Machines Built"], ["MachinesRemoved", "Machines Removed"],
-    ["TilesBuilt", "Tiles Placed"], ["TilesRemoved", "Tiles Removed"],
+    ["RocketsLaunched", "Team Rockets"], ["ResearchCompleted", "Research Completed"],
+    ["MachinesBuilt", "Entities Placed"], ["MachinesRemoved", "Entities Removed"],
+    ["TilesBuilt", "Tile Placements"], ["TilesRemoved", "Tile Removals"],
     ["TreesDestroyed", "Trees Destroyed"], ["OreMined", "Ore Mined"],
-    ["ItemsCrafted", "Items Crafted"], ["ItemsPickedUp", "Items Picked Up"],
+    ["ItemsCrafted", "Crafts Finished"], ["ItemsPickedUp", "Pickups"],
     ["Kills", "Kills"], ["Deaths", "Deaths"],
     ["DamageDealt", "Damage Dealt"], ["DistanceTravelled", "Distance Travelled"],
-    ["CapsulesUsed", "Capsules Used"], ["EntityRepaired", "Machines Repaired"],
+    ["CapsulesUsed", "Capsules Used"], ["EntityRepaired", "Repair Steps"],
     ["DeconstructionPlannerUsed", "Decon Planner Used"], ["MapTagsMade", "Map Tags Created"],
 ];
 const minuteStats = new Set(["Playtime", "AfkTime"]);
@@ -245,7 +245,9 @@ async function findPlayer(name) {
 }
 
 // A stat named by key or label, any case, spaces ignored ("kills", "ore mined", "OreMined"), plus short aliases
-const statAliases = { time: "Playtime", afk: "AfkTime", maps: "MapsPlayed", joins: "JoinCount", distance: "DistanceTravelled", damage: "DamageDealt" };
+const statAliases = { time: "Playtime", afk: "AfkTime", maps: "MapsPlayed", joins: "JoinCount", distance: "DistanceTravelled", damage: "DamageDealt",
+    // names from before these were relabelled, where the key is not the same
+    tilesplaced: "TilesBuilt", machinesrepaired: "EntityRepaired" };
 function resolveStat(text) {
     const wanted = text.toLowerCase().replace(/\s+/g, "");
     if (statAliases[wanted]) return statLabels.find(([key]) => key == statAliases[wanted]);
