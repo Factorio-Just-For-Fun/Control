@@ -761,7 +761,7 @@ function formatModerationEvent(server, entry) {
     switch (entry.event) {
         case "report": return `:triangular_flag_on_post: | ${name(entry.player)} was reported by ${by}${reason}${where}`;
         case "jail": return `:lock: | ${name(entry.player)} was jailed by ${by}${reason}${where}`;
-        case "unjail": return `:unlock: | ${name(entry.player)} was unjailed by ${by}${where}`;
+        case "unjail": return `:unlock: | ${name(entry.player)} was unjailed by ${by}${reason}${where}`;
         default: return null;
     }
 }

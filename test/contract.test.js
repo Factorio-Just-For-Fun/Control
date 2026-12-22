@@ -59,6 +59,6 @@ test("every moderation line has a message", { skip }, () => {
     assert.equal(lines.moderation.length, 3);
     for (const line of lines.moderation) {
         const message = bot.formatModerationEvent("A", JSON.parse(line));
-        assert.match(message, /Test\\_Player-1.*Other\\_Player/);
+        assert.match(message, /Test\\_Player-1.*Other\\_Player.*a "quoted" reason/);
     }
 });
