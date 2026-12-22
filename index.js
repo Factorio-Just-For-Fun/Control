@@ -431,7 +431,8 @@ class RefusedAnswerError extends Error {}
 const COMMAND_SUCCESS = "Command Complete";
 
 // Handle a line from server
-// Line is "save/request PlayerData name <raw>?"
+// Line is "save PlayerData name <json>" or "request PlayerData name <tag>?"; the tag (missing from older
+// scenarios) goes back with the answer, so the scenario can tell which of its requests it belongs to
 async function handleDatastoreLine(server, line) {
     const [ operation, category, name, ...jsonParts ] = line.split(" ");
 
@@ -440,17 +441,19 @@ async function handleDatastoreLine(server, line) {
     if (!name) throw new MalformedLineError("Missing player name");
 
     if (operation == "request") {
+        const tag = jsonParts[0];
         let data = await playerData.findOne({ username: name });
         if (data) {
             console.log(`Found data for player ${name}`);
             delete data.username;
             delete data._id;
+            delete data.valid; // the scenario's own load state, which older versions could save by mistake
         } else {
             console.log(`No data found for player ${name} on ${server}`);
             data = {"valid": true};
         }
 
-        const reply = await sendRcon(server, `/interface Datastore.ingest('request', 'PlayerData', '${ escapeString(name) }', '${ escapeString(JSON.stringify(data)) }')`);
+        const reply = await sendRcon(server, `/interface Datastore.ingest('request', 'PlayerData', '${ escapeString(name) }', '${ escapeString(JSON.stringify(data)) }'${ tag ? `, '${ escapeString(tag) }'` : "" })`);
         if (!String(reply).includes(COMMAND_SUCCESS)) throw new RefusedAnswerError(`the scenario refused the answer: ${String(reply).trim() || "empty reply"}`);
     } else if (operation == "save") {
         let data;
@@ -461,6 +464,7 @@ async function handleDatastoreLine(server, line) {
         }
         if (typeof data !== "object" || data === null || Array.isArray(data)) throw new MalformedLineError("Saved data is not an object");
         data["username"] = name;
+        delete data.valid;
 
         console.log(`Saving data for player ${name}, ${jsonParts.join(" ")}`);
         await playerData.replaceOne({ username: name }, data, { upsert: true });
@@ -500,20 +504,24 @@ function savePosition(key, position) {
     fs.renameSync(`${file}.tmp`, file);
 }
 
-// A request is stale if the same batch also holds a later save for that player: they have already
-// left, and answering would load old data into a player who is no longer there
+// A request is stale if the same batch also holds a later line for that player. After a save they have already
+// left, and answering would load old data into a player who is no longer there; a later request is a repeat, or
+// from a later session, and is the one to answer
 function isStaleRequest(lines, index) {
     const [ operation, category, name ] = lines[index].split(" ");
     if (operation != "request") return false;
     for (let i = index + 1; i < lines.length; i++) {
         const [ laterOperation, laterCategory, laterName ] = lines[i].split(" ");
-        if (laterOperation == "save" && laterCategory == category && laterName == name) return true;
+        if ((laterOperation == "save" || laterOperation == "request") && laterCategory == category && laterName == name) return true;
     }
     return false;
 }
 
-// Saves are retried until they reach the database (holding back the lines after them, to keep the order);
-// a failed request is dropped, since the scenario stops waiting for it after a few seconds anyway
+// Saves are retried until they reach the database (holding back the lines after them, to keep the order).
+// Requests are retried for a while: current scenarios ask again by themselves, but older worlds ask only once
+// and drop the player's whole session without an answer. One that may have reached the game is not repeated,
+// since older scenarios load a second answer over the running session.
+const REQUEST_ATTEMPTS = 6;
 async function handleDatastoreLineWithRetry(server, line) {
     for (let attempt = 1; ; attempt++) {
         try {
@@ -524,12 +532,13 @@ async function handleDatastoreLineWithRetry(server, line) {
                 console.error(`Skipping malformed datastore line from ${server} (${error.message}): ${line}`);
                 return;
             }
-            if (!line.startsWith("save ")) {
+            const isRequest = !line.startsWith("save ");
+            if (isRequest && (error instanceof RefusedAnswerError || error?.sent || attempt >= REQUEST_ATTEMPTS)) {
                 console.error(`Failed to handle datastore line from ${server}, not retrying: ${line}\n`, error);
                 return;
             }
             if (attempt === 1 || attempt % 12 === 0)
-                console.error(`Failed to save datastore line from ${server} (attempt ${attempt}), retrying every ${DATASTORE_RETRY_MS / 1000}s: ${line}\n`, error);
+                console.error(`Failed to handle datastore line from ${server} (attempt ${attempt}), retrying every ${DATASTORE_RETRY_MS / 1000}s: ${line}\n`, error);
             await sleep(DATASTORE_RETRY_MS);
         }
     }
@@ -682,7 +691,7 @@ async function watchLineFile(server, kind, filename, handleLine) {
 async function watchDatastore(server, filename) {
     return watchLineFile(server, "datastore", filename, async (lines, i) => {
         console.log(`Handling datastore line from ${server}: ${lines[i]}`);
-        if (isStaleRequest(lines, i)) console.log(`Skipping stale request, the player has since left: ${lines[i]}`);
+        if (isStaleRequest(lines, i)) console.log(`Skipping stale request, the player has since left or asked again: ${lines[i]}`);
         else await handleDatastoreLineWithRetry(server, lines[i]);
     });
 }
