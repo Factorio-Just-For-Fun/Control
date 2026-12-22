@@ -14,8 +14,8 @@ What it does, per server in `settings.json`:
   `?top [stat]` (saved statistics from MongoDB).
 - Scenario servers only: reads `ext/datastore.out` and answers player-data
   requests from MongoDB with `/interface Datastore.ingest(...)`, saves what the
-  scenario sends; posts `ext/moderation.out` (reports, jails, unjails) to the
-  console channel. Read positions are kept in `state/` (gitignored), and read
+  scenario sends; posts `ext/moderation.out` (reports, jails, unjails, script
+  errors) to the console channel. Read positions are kept in `state/` (gitignored), and read
   files are rotated to `<file>.old` once they pass `datastoreRotateBytes`.
 
 ## Run and check

@@ -62,3 +62,8 @@ test("every moderation line has a message", { skip }, () => {
         assert.match(message, /Test\\_Player-1.*Other\\_Player.*a "quoted" reason/);
     }
 });
+
+test("a script error has a message", { skip }, () => {
+    const message = bot.formatModerationEvent("A", JSON.parse(lines.script_error));
+    assert.match(message, /^:warning: .*an event handler.*"went" wrong$/);
+});

@@ -744,7 +744,8 @@ async function watchDatastore(server, filename) {
 // MODERATION FEED
 //
 
-// The scenario appends one JSON object per line to ext/moderation.out: {event, player, by, reason?, tick}
+// The scenario appends one JSON object per line to ext/moderation.out: {event, player, by, reason?, tick},
+// or {event: "script_error", where, message, tick?} for an error in the scenario's own code
 const MODERATION_RETRY_MS = 30_000;
 const automaticActors = {
     "<reports>": "the report threshold",
@@ -762,6 +763,7 @@ function formatModerationEvent(server, entry) {
         case "report": return `:triangular_flag_on_post: | ${name(entry.player)} was reported by ${by}${reason}${where}`;
         case "jail": return `:lock: | ${name(entry.player)} was jailed by ${by}${reason}${where}`;
         case "unjail": return `:unlock: | ${name(entry.player)} was unjailed by ${by}${reason}${where}`;
+        case "script_error": return `:warning: | Script error in ${escapeForDiscord(String(entry.where ?? "?"))}${where}: ${escapeForDiscord(String(entry.message ?? "?"))}`;
         default: return null;
     }
 }
