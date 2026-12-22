@@ -2,7 +2,9 @@
 
 const { test, beforeEach } = require("node:test");
 const assert = require("node:assert/strict");
-const { bot, documents, sent, logged, reset } = require("./bot.js");
+const fs = require("fs");
+const path = require("path");
+const { bot, directory, documents, sent, logged, reset } = require("./bot.js");
 
 beforeEach(reset);
 
@@ -81,4 +83,33 @@ test("PD-008: the valid flag is neither stored nor sent", async () => {
     documents.set("Someone", { valid: false });
     await bot.handleDatastoreLine("A", "request PlayerData Someone");
     assert.ok(!sent[0].command.includes("valid"));
+});
+
+test("PD-006: a request is answered with a save another server's reader has not handled yet", async () => {
+    const filename = path.join(directory, "B", "datastore.out");
+    const handled = 'save PlayerData Someone {"Statistics":{"Playtime":1}}\n';
+    fs.writeFileSync(filename, handled + 'save PlayerData Someone {"Statistics":{"Playtime":2}}\nsave PlayerData Someone {"Stat');
+    const position = { inode: fs.statSync(filename).ino, offset: handled.length };
+    bot.datastoreReaders.set("B", { filename, position: () => position });
+    documents.set("Someone", { Statistics: { Playtime: 1 } });
+
+    const answered = async server => {
+        sent.length = 0;
+        await bot.handleDatastoreLine(server, "request PlayerData Someone");
+        return sent[0].command;
+    };
+    const playtime = value => bot.escapeString(`{"Statistics":{"Playtime":${value}}}`);
+    assert.ok((await answered("A")).includes(playtime(2)), "the unhandled save");
+    assert.ok((await answered("B")).includes(playtime(1)), "a server's own file is read in order");
+
+    // the same save in a file that is being rotated out
+    fs.renameSync(filename, `${filename}.old`);
+    position.old = { inode: position.inode, offset: position.offset };
+    position.inode = null;
+    position.offset = 0;
+    assert.ok((await answered("A")).includes(playtime(2)), "the rotated file");
+    position.old.offset = fs.statSync(`${filename}.old`).size;
+    assert.ok((await answered("A")).includes(playtime(1)), "nothing left to handle");
+    fs.unlinkSync(`${filename}.old`);
+    bot.datastoreReaders.clear();
 });

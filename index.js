@@ -442,7 +442,8 @@ async function handleDatastoreLine(server, line) {
 
     if (operation == "request") {
         const tag = jsonParts[0];
-        let data = await playerData.findOne({ username: name });
+        // A save another server has written but that is not in the database yet is newer than the database
+        let data = await findPendingSave(server, name) ?? await playerData.findOne({ username: name });
         if (data) {
             console.log(`Found data for player ${name}`);
             delete data.username;
@@ -544,6 +545,44 @@ async function handleDatastoreLineWithRetry(server, line) {
     }
 }
 
+// Every datastore reader by server: its file, and a function for its current position (null before the first read)
+const datastoreReaders = new Map();
+
+// The servers' files are read independently, so a player who moves from one server to another can be requested by
+// the second before the save from the first was handled (its reader is asleep, busy or retrying). Look for such a
+// save in what the other readers have yet to handle; returns its data, or null.
+async function findPendingSave(server, name) {
+    const prefix = `save PlayerData ${name} `;
+    let pending = null;
+    for (const [other, reader] of datastoreReaders) {
+        const position = reader.position();
+        if (other === server || !position) continue;
+        // the same order as they are read in: what is left of a rotated file, then the current one
+        const files = [[`${reader.filename}.old`, position.old], [reader.filename, position]];
+        for (const [file, progress] of files) {
+            if (!progress) continue;
+            let content;
+            try {
+                content = await fs.promises.readFile(file);
+                const { ino } = await fs.promises.stat(file);
+                // another file than the position is for: all of it is still unread
+                content = content.subarray(ino === progress.inode ? progress.offset : 0);
+            } catch (error) {
+                if (error.code !== "ENOENT") console.error(`Could not look for unhandled saves in ${file}: ${error}`);
+                continue;
+            }
+            for (const line of content.subarray(0, content.lastIndexOf(0x0a) + 1).toString("utf8").split("\n")) {
+                if (!line.startsWith(prefix)) continue;
+                try {
+                    pending = JSON.parse(line.slice(prefix.length));
+                    console.log(`Using a save for ${name} from ${other} that is not in the database yet`);
+                } catch (_) {} // reported when its own reader gets to it
+            }
+        }
+    }
+    return pending;
+}
+
 // Read the complete lines of file from progress.offset onwards and pass each to handleLine(lines, index),
 // saving the position after each line. A partial last line is left for the next read, once its newline is written.
 async function readLines(key, file, progress, position, handleLine) {
@@ -587,6 +626,7 @@ async function watchLineFile(server, kind, filename, handleLine) {
     const key = `${server}.${kind}`;
     const oldFilename = `${filename}.old`;
     let position = loadPosition(key);
+    if (kind === "datastore") datastoreReaders.set(server, { filename, position: () => position });
     let missingLogged = false;
 
     // A crash between the rename and saving the position leaves the .old file untracked: adopt it
@@ -832,7 +872,7 @@ function fileUpdateWatcher(filename, handler) {
 if (process.env.CONTROL_TEST) {
     module.exports = {
         rcons, playerData, escapeString, statLabels, formatModerationEvent,
-        handleDatastoreLine, handleDatastoreLineWithRetry, isStaleRequest, watchDatastore,
+        datastoreReaders, handleDatastoreLine, handleDatastoreLineWithRetry, isStaleRequest, watchDatastore,
     };
 } else {
     // Last-resort safety net: log instead of letting Node exit on a stray rejection
