@@ -70,6 +70,11 @@ documents every key.
   `\039`, because `/interface` pre-parses `"..."`) and chat through
   `stripRichText`; keep these in step with the scenario's command parsing and
   `sanitize_chat_string`.
+- Worlds keep the scenario version they were created with, so the bot must work
+  with old scenarios too. New ones tag each request (the tag is sent back with
+  the answer) and ask again until the data loads; old ones send no tag, ask once
+  and load a second answer over the running session, so a request that may have
+  reached the game is never repeated.
 - File formats shared with the scenario (`datastore.out`, `moderation.out`,
   `Datastore.ingest`) change in both repos together.
 - Commit subjects are short imperatives describing the change.
